@@ -8,7 +8,11 @@ class LastFmWidget {
     this.apiKey = options.apiKey;
     this.user = options.user;
     this.containerSelector = options.containerSelector;
-    this.updateInterval = options.updateInterval || 30000; // 30 seconds default
+    // Last.fm ma limity zapytań - nie schodź poniżej 15 s
+    this.updateInterval = Math.max(options.updateInterval || 30000, 15000);
+    this.currentDelay = this.updateInterval;
+    this.isFetching = false;
+    this.timer = null;
     this.container = document.querySelector(this.containerSelector);
     this.currentTrack = null;
     this.isPlaying = false;
@@ -46,13 +50,15 @@ class LastFmWidget {
     // Create the widget HTML structure
     this.createWidgetStructure();
     
-    // Start fetching data
+    // Start fetching data (kolejne zapytania planuje scheduleNext)
     this.fetchNowPlaying();
     
-    // Set update interval
-    setInterval(() => {
-      this.fetchNowPlaying();
-    }, this.updateInterval);
+    // Gdy karta wraca na wierzch - od razu odśwież
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        this.fetchNowPlaying();
+      }
+    });
     
     // Listen for language changes
     document.addEventListener('languageChanged', (e) => {
@@ -152,30 +158,56 @@ class LastFmWidget {
     this.notesContainer = notesContainer;
   }
   
+  scheduleNext() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.fetchNowPlaying(), this.currentDelay);
+  }
+  
   async fetchNowPlaying() {
+    // Nie odpytuj w tle i nie dubluj zapytań
+    if (this.isFetching) return;
+    if (document.hidden) {
+      this.scheduleNext();
+      return;
+    }
+    
+    this.isFetching = true;
     try {
-      const url = `https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user=${this.user}&api_key=${this.apiKey}&format=json&limit=1`;
+      const url = `https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user=${encodeURIComponent(this.user)}&api_key=${this.apiKey}&format=json&limit=1`;
       const response = await fetch(url);
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       
-      if (data.error) {
-        throw new Error(data.message);
+      if (!response.ok || data.error) {
+        const err = new Error(data.message || `HTTP ${response.status}`);
+        err.code = data.error;
+        throw err;
       }
       
+      this.currentDelay = this.updateInterval;
       this.processTrackData(data);
     } catch (error) {
-      console.error('Error fetching Last.fm data:', error);
-      this.showErrorState();
+      // 29 = rate limit, 26 = klucz API zawieszony, 10 = zły klucz, 6 = zły użytkownik
+      console.error(`Error fetching Last.fm data${error.code ? ` (kod ${error.code})` : ''}:`, error.message);
+      // Przy błędzie zwalniaj, maks. do 5 minut
+      this.currentDelay = Math.min(this.currentDelay * 2, 300000);
+      if (!this.currentTrack) {
+        this.showErrorState();
+      }
+    } finally {
+      this.isFetching = false;
+      this.scheduleNext();
     }
   }
   
   processTrackData(data) {
-    if (!data.recenttracks || !data.recenttracks.track || data.recenttracks.track.length === 0) {
+    if (!data.recenttracks || !data.recenttracks.track || (Array.isArray(data.recenttracks.track) && data.recenttracks.track.length === 0)) {
       this.showNotPlayingState();
       return;
     }
     
-    const track = data.recenttracks.track[0];
+    // Last.fm czasem zwraca pojedynczy obiekt zamiast tablicy
+    const tracks = Array.isArray(data.recenttracks.track) ? data.recenttracks.track : [data.recenttracks.track];
+    const track = tracks[0];
     const isNowPlaying = track['@attr'] && track['@attr'].nowplaying === 'true';
     
     // If same track is still playing, don't update the UI
@@ -190,7 +222,7 @@ class LastFmWidget {
     this.currentTrack = {
       name: track.name,
       artist: track.artist['#text'],
-      album: track.album['#text'],
+      album: track.album ? track.album['#text'] : '',
       artwork: this.getBestArtwork(track.image),
       url: track.url
     };
@@ -278,7 +310,8 @@ class LastFmWidget {
   }
   
   showErrorState() {
-    this.statusElement.textContent = 'Error loading Last.fm data';
+    const lang = document.documentElement.getAttribute('lang') || 'pl';
+    this.statusElement.textContent = lang === 'pl' ? 'Last.fm chwilowo nie odpowiada' : 'Last.fm is unavailable';
     this.trackNameElement.textContent = '—';
     this.trackNameElement.removeAttribute('data-text'); // Usuń atrybut data-text przy błędzie
     this.trackNameElement.classList.remove('scrolling'); // Usuń klasę scrolling
@@ -340,7 +373,7 @@ document.addEventListener('DOMContentLoaded', function() {
     apiKey: '03a0206d850fd37fa7f253f0abdd63ca', // You need to replace this with your Last.fm API key
     user: 'kuni_mlb', // Replace with your Last.fm username
     containerSelector: '#now-playing-container',
-    updateInterval: 500 // Update every 0.5 seconds
+    updateInterval: 30000 // Co 30 s (Last.fm ma limity zapytań)
   });
   
   // Listen for language change events
